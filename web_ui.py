@@ -496,6 +496,8 @@ MAIL_CONFIG_PATH = os.path.join(evidence.BASE_DIR, "web_mail_config.json")
 # Avoid persisting a multi-MB job history file too frequently while workers
 # are appending logs in parallel.
 JOB_PERSIST_MIN_INTERVAL_SEC = 2.0
+# Background writer: save the job history file at most this often while jobs run.
+JOB_PERSIST_BACKGROUND_INTERVAL_SEC = 5.0
 JOB_LIST_RECENT_LOG_LIMIT_DEFAULT = 40
 JOB_LIST_RECENT_LOG_LIMIT_MAX = 200
 JOB_HISTORY_RETENTION_DAYS = max(0, int(os.getenv("WEB_JOB_HISTORY_RETENTION_DAYS", "30") or 30))
@@ -2833,12 +2835,51 @@ def _prune_job_history_items(items: list[dict[str, Any]]) -> tuple[list[dict[str
     return kept, pruned
 
 
+_JOB_PERSIST_DIRTY = threading.Event()
+_JOB_PERSIST_THREAD_LOCK = threading.Lock()
+_JOB_PERSIST_THREAD: threading.Thread | None = None
+
+
+def _job_persister_loop() -> None:
+    """Write the job history file in the background, at most every few seconds."""
+    while True:
+        _JOB_PERSIST_DIRTY.wait()
+        time.sleep(JOB_PERSIST_BACKGROUND_INTERVAL_SEC)
+        _JOB_PERSIST_DIRTY.clear()
+        try:
+            _write_jobs_file()
+        except Exception as exc:
+            try:
+                evidence.write_log(f"[WARN] Background job history save failed: {exc}")
+            except Exception:
+                pass
+
+
 def _persist_jobs(force: bool = False) -> None:
+    """
+    Save job history. Normal calls (every log line from every block) only mark it
+    dirty: a background thread writes the file. The file grows to tens of MB, and
+    writing it from the block threads made each link wait 25-60 s on busy runs.
+    force=True (job start/finish/stop) still writes right away.
+    """
+    global _JOB_PERSIST_THREAD
+    if force:
+        _write_jobs_file()
+        return
+    _JOB_PERSIST_DIRTY.set()
+    if _JOB_PERSIST_THREAD is None or not _JOB_PERSIST_THREAD.is_alive():
+        with _JOB_PERSIST_THREAD_LOCK:
+            if _JOB_PERSIST_THREAD is None or not _JOB_PERSIST_THREAD.is_alive():
+                _JOB_PERSIST_THREAD = threading.Thread(
+                    target=_job_persister_loop, name="job-history-writer", daemon=True
+                )
+                _JOB_PERSIST_THREAD.start()
+
+
+def _write_jobs_file() -> None:
     global _LAST_JOB_PERSIST_TS
     now = time.time()
     with JOB_PERSIST_LOCK:
-        if not force and (now - _LAST_JOB_PERSIST_TS) < JOB_PERSIST_MIN_INTERVAL_SEC:
-            return
         with JOBS_LOCK:
             payload = [_serialize_job(job) for job in JOBS.values()]
             payload, _ = _prune_job_history_items(payload)
@@ -2854,7 +2895,9 @@ def _persist_jobs(force: bool = False) -> None:
         )
         try:
             with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
+                # Compact JSON built in one shot (C encoder): ~5x faster than json.dump
+                # with indent on a file of tens of MB.
+                f.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
             os.replace(temp_path, history_path)
             _LAST_JOB_PERSIST_TS = now
         finally:

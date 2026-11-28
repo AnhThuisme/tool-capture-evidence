@@ -7,6 +7,7 @@ import threading
 import shutil
 import json
 import base64
+import hashlib
 import re
 import signal
 import calendar
@@ -77,7 +78,7 @@ UNAVAILABLE_STOP_BLOCK_AFTER = 3
 # added; extra blocks wait and start as soon as a running block finishes.
 # Roughly 8 per Facebook account is safe; more on one account gets the session
 # logged out by Facebook. Change this single number to tune.
-MAX_PARALLEL_BLOCKS = 5
+MAX_PARALLEL_BLOCKS = 3
 # Do NOT push Facebook cookies (from Settings or from another block) into the
 # block Chromes: each block uses the login saved in its own Chrome profile.
 # Injecting one session into many Chromes at once made FB log that session out
@@ -93,6 +94,39 @@ ERROR_NOTE_PREFIXES = ("err", "lỗi", "loi:", "loi ", "error", "fail", "timeout
 
 def is_error_note_value(value) -> bool:
     return str(value or "").strip().lower().startswith(ERROR_NOTE_PREFIXES)
+
+
+# Google API calls (Drive upload, Sheet write) retry this many times on a dropped
+# connection / 5xx before the row fails.
+GOOGLE_API_RETRIES = 4
+# Wait before running a row again after a network error.
+NETWORK_RETRY_WAIT_SEC = 5.0
+_TRANSIENT_NETWORK_MARKERS = (
+    "eof occurred in violation of protocol",
+    "sslerror",
+    "ssleoferror",
+    "ssl:",
+    "_ssl.c",
+    "connection reset",
+    "connection aborted",
+    "connectionreseterror",
+    "broken pipe",
+    "remote end closed connection",
+    "remotedisconnected",
+    "temporarily unavailable",
+    "502 bad gateway",
+    "503 service unavailable",
+    "internal error encountered",
+    "backenderror",
+)
+
+
+def is_transient_network_error(exc) -> bool:
+    """A short network hiccup talking to Google (worth retrying), not a real failure."""
+    msg = str(exc or "").lower()
+    if any(m in msg for m in _TRANSIENT_NETWORK_MARKERS):
+        return True
+    return type(exc).__name__ in ("SSLError", "SSLEOFError", "ConnectionResetError", "RemoteDisconnected")
 
 
 def is_facebook_reel_url(url: str) -> bool:
@@ -251,6 +285,10 @@ PLEASE_WAIT_POLL_SEC = 0.5
 BLANK_SCREEN_RETRY_DELAY_SEC = 4.0
 BLANK_SCREEN_MAX_RETRIES = 1
 MULTI_CAPTURE_INTERVAL_SEC = 1.5
+# Pause after scrolling a comment into the middle of the screen, before the shot.
+FB_COMMENT_SETTLE_BEFORE_SHOT_SEC = 0.5
+# Pause after closing Facebook's "log in / see more" popup (was 1.2s).
+FB_POPUP_CLOSE_SETTLE_SEC = 0.5
 # Extra pause after a TikTok page looks ready, so the video frame is drawn (was 2.0).
 TIKTOK_SETTLE_AFTER_READY_SEC = 1.2
 FB_COMMENT_READY_WAIT = 2.5
@@ -1499,7 +1537,30 @@ def build_collage_png(image_bytes_list: list[bytes]) -> bytes:
     return out_buf.getvalue()
 
 
+_BLANK_CHECK_CACHE: dict[bytes, bool] = {}
+_BLANK_CHECK_CACHE_LOCK = threading.Lock()
+
+
 def is_blank_like_screenshot_png(image_bytes: bytes) -> bool:
+    """
+    Cached wrapper: the same screenshot is checked up to 3 times per link and each
+    check decodes the full PNG (~0.2s), so remember the answer for recent images.
+    """
+    if not image_bytes:
+        return True
+    key = hashlib.sha1(image_bytes).digest()
+    with _BLANK_CHECK_CACHE_LOCK:
+        if key in _BLANK_CHECK_CACHE:
+            return _BLANK_CHECK_CACHE[key]
+    result = _is_blank_like_screenshot_png_uncached(image_bytes)
+    with _BLANK_CHECK_CACHE_LOCK:
+        if len(_BLANK_CHECK_CACHE) >= 64:
+            _BLANK_CHECK_CACHE.clear()
+        _BLANK_CHECK_CACHE[key] = result
+    return result
+
+
+def _is_blank_like_screenshot_png_uncached(image_bytes: bytes) -> bool:
     """
     Heuristic for blank/placeholder screenshots (white/black/near-solid canvas or skeleton loaders).
     Returns True when frame has very low visual variance, solid color, or skeleton loading screen.
@@ -2502,7 +2563,7 @@ def should_preserve_capture_scroll_position(url: str) -> bool:
     return is_facebook_comment_url(url)
 
 
-def ensure_facebook_comment_in_view(driver, url: str) -> bool:
+def ensure_facebook_comment_in_view(driver, url: str, settle_sec: float = 1.0) -> bool:
     """
     For Facebook comment links, locate the target comment element and scroll it
     into center view so that screenshots accurately capture the comment even when post images are large.
@@ -2572,8 +2633,8 @@ def ensure_facebook_comment_in_view(driver, url: str) -> bool:
                 comment_id or "",
             )
         )
-        if scrolled:
-            time.sleep(1.0)
+        if scrolled and settle_sec > 0:
+            time.sleep(settle_sec)
         return scrolled
     except Exception:
         return False
@@ -7946,7 +8007,7 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                         return out
                 except Exception as e:
                     last_err = e
-                    if not _is_quota_error(e):
+                    if not (_is_quota_error(e) or is_transient_network_error(e)):
                         raise
                     sleep_s = min(20.0, (1.3 ** attempt) * 1.2)
                     write_log(
@@ -8325,6 +8386,9 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                         return
             worker_driver = _start_worker_driver(block_index, str(block.get("mode", "seeding")))
             local_is_main_driver = bool(worker_driver) and (worker_driver is app.driver)
+            # Cell colouring (red/yellow/white) is cosmetic: send it in the background so
+            # the block goes on to the next link instead of waiting for Google.
+            highlight_executor = ThreadPoolExecutor(max_workers=1)
             try:
                 # Each worker gets its own Google API clients to avoid SSL/socket corruption
                 # when sharing httplib2 transport across threads.
@@ -8388,6 +8452,21 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                 air_dates = block["air_dates"]
                 start_at = block["start_line"]
 
+                # Rows the tool may have coloured before (error / unavailable from an
+                # earlier run). Only these need the "paint white again" call on success;
+                # skipping it for the rest saves a Sheets request per link.
+                rows_with_old_issue: set[int] = set(stored_error_rows or [])
+                for i_old in range(len(links)):
+                    r_old = row_numbers[i_old] if i_old < len(row_numbers) else (i_old + 4)
+                    for col_values in (results, captions_existing, screenshots_existing):
+                        old_val = str(col_values[i_old] if i_old < len(col_values) else "").strip()
+                        if old_val and (
+                            is_error_note_value(old_val)
+                            or old_val.lower().startswith("nội dung không khả dụng")
+                        ):
+                            rows_with_old_issue.add(r_old)
+                            break
+
                 def _highlight_row_cells(row: int, fill_rgb: dict[str, float], color_name: str):
                     if not highlight_sheet_errors_enabled or not highlight_columns or row < 1:
                         return
@@ -8414,10 +8493,17 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                         )
                     if not requests:
                         return
-                    safe_sheet_write(
-                        lambda: local_spreadsheet.batch_update({"requests": requests}),
-                        op_desc=f"highlight_{color_name}_row_{row}",
-                    )
+
+                    def _send_highlight():
+                        try:
+                            safe_sheet_write(
+                                lambda: local_spreadsheet.batch_update({"requests": requests}),
+                                op_desc=f"highlight_{color_name}_row_{row}",
+                            )
+                        except Exception as hl_exc:
+                            write_log(f"[WARN] Highlight row {row} ({color_name}) failed: {hl_exc}")
+
+                    highlight_executor.submit(_send_highlight)
 
                 def _mark_row_unavailable(row: int):
                     _highlight_row_cells(
@@ -8434,6 +8520,8 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                     )
 
                 def _mark_row_success(row: int):
+                    if (not is_scan_mode) and row not in rows_with_old_issue:
+                        return  # never coloured before: already white
                     _highlight_row_cells(
                         row,
                         {"red": 1.0, "green": 1.0, "blue": 1.0},
@@ -8448,6 +8536,7 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
 
                 retry_once_by_row: set[int] = set()
                 timeout_retried_rows: set[int] = set()
+                network_retried_rows: set[int] = set()
                 comment_missing_warned: set[int] = set()
                 # Consecutive rows where FB showed its login page. When a block's Chrome
                 # is clearly logged out, stop that block instead of loading hundreds of
@@ -8510,6 +8599,15 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                         expected_scan_text = str(scan_expected_texts[idx]).strip()
 
                     eta_text = _start_row(log_block_name, row, url)
+                    # Real per-step timing for this row, shown in the OK log line.
+                    row_t0 = time.monotonic()
+                    lap_state = {"t": row_t0}
+                    step_times: dict[str, float] = {}
+
+                    def _lap(step: str):
+                        now_t = time.monotonic()
+                        step_times[step] = step_times.get(step, 0.0) + (now_t - lap_state["t"])
+                        lap_state["t"] = now_t
 
                     if (not is_scan_mode) and (not app.force_run_all.get()):
                         # "Chạy đè" OFF: a cell counts as done when it has any data,
@@ -8579,9 +8677,11 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                     # A session that is working in another block beats Settings.
                                     inject_fb_live_session(worker_driver, job_owner_email)
                                 wait_facebook_pace(should_stop=lambda: not getattr(app, "is_running", True))
+                                _lap("chờ lượt FB")
 
                             worker_driver.get(url)
                             wait_page_ready(worker_driver, timeout=PAGE_READY_TIMEOUT)
+                            _lap("tải trang")
 
                             if is_facebook:
                                 try:
@@ -8712,7 +8812,7 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                         f"{block_name}: Đã thử đóng popup đăng nhập Facebook trước khi chụp",
                                         "start",
                                     )
-                                    time.sleep(1.2)
+                                    time.sleep(FB_POPUP_CLOSE_SETTLE_SEC)
                                 if is_facebook_login_wall(worker_driver) and not (FB_AUTO_INJECT_COOKIE or is_facebook_reel_url(url)):
                                     # This block's Chrome is not logged in to Facebook. Cookie
                                     # injection is only for Reels, so fail the row (never upload a login page).
@@ -8791,7 +8891,7 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                 except Exception:
                                     closed_fb_gate = False
                                 if closed_fb_gate:
-                                    time.sleep(1.2)
+                                    time.sleep(FB_POPUP_CLOSE_SETTLE_SEC)
                                     technical_error_message = get_temporary_platform_error(worker_driver, url)
                                     unavailable = is_unavailable_content_page(worker_driver, url)
                             if technical_error_message:
@@ -8884,25 +8984,28 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                     if len(existing_files) > 1:
                                         for dup in existing_files[1:]:
                                             try:
-                                                local_drive_service.files().delete(fileId=dup, supportsAllDrives=True).execute()
+                                                local_drive_service.files().delete(fileId=dup, supportsAllDrives=True).execute(num_retries=GOOGLE_API_RETRIES)
                                             except Exception:
                                                 pass
                                         with drive_cache_lock:
                                             existing_files_by_name[file_name] = [file_id_local]
-                                    local_drive_service.files().update(
+                                    # Ask for the link in the same call (was a separate files().get).
+                                    uploaded_local = local_drive_service.files().update(
                                         fileId=file_id_local,
                                         media_body=media,
+                                        fields="id,webViewLink",
                                         supportsAllDrives=True,
-                                    ).execute()
+                                    ).execute(num_retries=GOOGLE_API_RETRIES)
                                 else:
                                     is_new_file_local = True
                                     file_meta_local = {"name": file_name, "parents": [drive_id]}
+                                    # One call returns id + view link + current sharing.
                                     uploaded_local = local_drive_service.files().create(
                                         body=file_meta_local,
                                         media_body=media,
-                                        fields="id",
+                                        fields="id,webViewLink,permissions(type,role)",
                                         supportsAllDrives=True,
-                                    ).execute()
+                                    ).execute(num_retries=GOOGLE_API_RETRIES)
                                     file_id_local = uploaded_local.get("id")
                                     if not file_id_local:
                                         raise Exception("UPLOAD_FAIL")
@@ -8910,20 +9013,30 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                         existing_files_by_name[file_name] = [file_id_local]
 
                                 if is_new_file_local:
-                                    local_drive_service.permissions().create(
+                                    # Skip the extra sharing call when the file is already
+                                    # "anyone with the link" (inherited from a shared folder).
+                                    already_public = any(
+                                        str((perm or {}).get("type") or "") == "anyone"
+                                        for perm in (uploaded_local.get("permissions") or [])
+                                    )
+                                    if not already_public:
+                                        local_drive_service.permissions().create(
+                                            fileId=file_id_local,
+                                            body={"type": "anyone", "role": "reader"},
+                                            supportsAllDrives=True,
+                                        ).execute(num_retries=GOOGLE_API_RETRIES)
+                                web_link_local = uploaded_local.get("webViewLink")
+                                if not web_link_local:
+                                    file_info_local = local_drive_service.files().get(
                                         fileId=file_id_local,
-                                        body={"type": "anyone", "role": "reader"},
+                                        fields="webViewLink",
                                         supportsAllDrives=True,
-                                    ).execute()
-                                file_info_local = local_drive_service.files().get(
-                                    fileId=file_id_local,
-                                    fields="webViewLink",
-                                    supportsAllDrives=True,
-                                ).execute()
-                                web_link_local = file_info_local.get("webViewLink")
+                                    ).execute(num_retries=GOOGLE_API_RETRIES)
+                                    web_link_local = file_info_local.get("webViewLink")
                                 direct_local = f"https://drive.google.com/uc?export=view&id={file_id_local}&ts={int(time.time())}"
                                 return file_id_local, web_link_local, direct_local
 
+                            _lap("kiểm tra trang")
                             for shot_idx in range(1, effective_captures + 1):
                                 using_oembed_capture = bool(shot_idx == 1 and tiktok_oembed_png)
                                 png_bytes = tiktok_oembed_png if using_oembed_capture else b""
@@ -8957,7 +9070,8 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                             break
                                     reset_capture_scroll_to_top(worker_driver, url)
                                     if is_facebook_comment_url(url):
-                                        ensure_facebook_comment_in_view(worker_driver, url)
+                                        # No pause here: wait_for_capture_surface_ready() just below waits.
+                                        ensure_facebook_comment_in_view(worker_driver, url, settle_sec=0.0)
                                     first_capture_delay = SCREENSHOT_CAPTURE_DELAY + (
                                         TIKTOK_FIRST_CAPTURE_EXTRA_SEC if is_tiktok else 0.0
                                     )
@@ -8970,8 +9084,11 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                     time.sleep(MULTI_CAPTURE_INTERVAL_SEC)
                                 if not png_bytes:
                                     if is_facebook_comment_url(url):
-                                        ensure_facebook_comment_in_view(worker_driver, url)
-                                        time.sleep(1.0)
+                                        # Re-centre (the page may have shifted while loading), then a
+                                        # short pause before the shot (was 1s + 0.5s here, plus 1s above).
+                                        ensure_facebook_comment_in_view(
+                                            worker_driver, url, settle_sec=FB_COMMENT_SETTLE_BEFORE_SHOT_SEC
+                                        )
                                         if row not in comment_missing_warned and not is_facebook_target_comment_on_page(worker_driver, url):
                                             # Warn only: the row is still captured and counted as OK.
                                             comment_missing_warned.add(row)
@@ -9065,7 +9182,9 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                     file_name = f"{base_name}_S{shot_idx}.png"
                                 else:
                                     file_name = f"{base_name}.png"
+                                _lap("chụp")
                                 file_id, web_link, direct_link = _upload_png_as(file_name, png_bytes)
+                                _lap("Drive")
                                 if shot_idx == 1:
                                     link_drive = web_link
                                     direct_url = direct_link
@@ -9169,6 +9288,7 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                 lambda: local_worksheet.batch_update(updates, value_input_option="USER_ENTERED"),
                                 op_desc=f"batch_update_row_{row}",
                             )
+                            _lap("ghi Sheet")
                         if is_scan_mode:
                             if negative_term_hit:
                                 _mark_row_failed(row)
@@ -9216,7 +9336,25 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                             _finish_row_unavailable(log_block_name, row, "Nội dung không khả dụng", eta_text, issue_columns=issue_columns)
                         else:
                             _mark_row_success(row)
-                            _finish_row_ok(log_block_name, row, url, eta_text, issue_columns=issue_columns)
+                            _lap("khác")
+                            timing_parts = ", ".join(
+                                f"{k} {v:.1f}s" for k, v in step_times.items() if v >= 0.05
+                            )
+                            _finish_row_ok(
+                                log_block_name,
+                                row,
+                                url,
+                                eta_text,
+                                msg=(
+                                    f"{log_block_name}: {url[:110]} | "
+                                    f"⏱ {time.monotonic() - row_t0:.1f}s ({timing_parts})"
+                                ),
+                                issue_columns=issue_columns,
+                            )
+                            write_log(
+                                f"[TIMING] {log_block_name} row {row}: total {time.monotonic() - row_t0:.1f}s ({timing_parts}, "
+                                f"ghi log {time.monotonic() - lap_state['t']:.1f}s)"
+                            )
                         if (not is_scan_mode) and unavailable and (not technical_error_message):
                             unavailable_streak += 1
                         else:
@@ -9286,6 +9424,28 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                     continue
                                 write_log(f"[WARN] Row {row} already retried once after browser recovery; mark failed.")
                         err_low = str(e or "").lower()
+                        if (not is_scan_mode) and is_transient_network_error(e) and row not in network_retried_rows:
+                            # Google Drive/Sheets connection dropped (e.g. "EOF occurred in violation
+                            # of protocol"): rebuild the Drive client and run the row once more.
+                            network_retried_rows.add(row)
+                            ui_call(
+                                ui_add_log,
+                                row,
+                                "WARN",
+                                "RETRY",
+                                f"{log_block_name}: Mất kết nối tới Google (SSL), chờ {int(NETWORK_RETRY_WAIT_SEC)}s rồi thử lại dòng này...",
+                                "start",
+                            )
+                            write_log(f"[WARN] Row {row} network error, retrying: {e}")
+                            wait_until = time.monotonic() + NETWORK_RETRY_WAIT_SEC
+                            while time.monotonic() < wait_until and getattr(app, "is_running", True):
+                                time.sleep(0.5)
+                            try:
+                                local_drive_service = build("drive", "v3", credentials=local_creds)
+                            except Exception as rebuild_exc:
+                                write_log(f"[WARN] Rebuild Drive client failed: {rebuild_exc}")
+                            pending_indexes.insert(0, idx)
+                            continue
                         if (
                             (not is_scan_mode)
                             and ("timeoutexception" in err_low or "timed out" in err_low)
@@ -9355,6 +9515,8 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                 write_log(f"[WARN] {log_block_name}: stopped after {fb_login_wall_streak} consecutive FB login walls")
                                 break
             finally:
+                # Let the queued cell colouring finish before the block ends.
+                highlight_executor.shutdown(wait=True)
                 if (not local_is_main_driver) and worker_driver:
                     if AUTO_CLOSE_BLOCK_CHROME:
                         close_block_chrome(worker_driver, get_post_port(block_index, browser_port))
