@@ -7,6 +7,7 @@ import threading
 import shutil
 import json
 import base64
+import collections
 import hashlib
 import re
 import signal
@@ -289,6 +290,16 @@ MULTI_CAPTURE_INTERVAL_SEC = 1.5
 FB_COMMENT_SETTLE_BEFORE_SHOT_SEC = 0.5
 # Pause after closing Facebook's "log in / see more" popup (was 1.2s).
 FB_POPUP_CLOSE_SETTLE_SEC = 0.5
+# Keep every block's Chrome drawing even when its window is behind other windows.
+# Without these, Windows reports a covered window as hidden, Chrome stops painting
+# it and the screenshot hangs: "Timed out receiving message from renderer".
+CHROME_NO_THROTTLE_ARGS = [
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
+    "--disable-background-timer-throttling",
+]
+# Chrome reads only the LAST --disable-features flag, so all features go in one.
+CHROME_DISABLE_FEATURES_ARG = "--disable-features=TranslateUI,CalculateNativeWinOcclusion"
 # Extra pause after a TikTok page looks ready, so the video frame is drawn (was 2.0).
 TIKTOK_SETTLE_AFTER_READY_SEC = 1.2
 FB_COMMENT_READY_WAIT = 2.5
@@ -7127,7 +7138,18 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
 
     def ui_update_summary(done: int, total: int, ok_count: int, fail_count: int, eta_text: str, unavailable_count: int = 0):
         if hasattr(app, "update_progress_summary"):
-            app.update_progress_summary(done, total, ok_count, fail_count, eta_text, unavailable_count)
+            try:
+                extra = dict(eta_extra)
+            except NameError:
+                extra = {"skipped": 0, "abandoned": 0}
+            try:
+                app.update_progress_summary(
+                    done, total, ok_count, fail_count, eta_text, unavailable_count,
+                    skipped=extra["skipped"], abandoned=extra["abandoned"],
+                )
+            except TypeError:
+                # Desktop app: older signature without skipped/abandoned.
+                app.update_progress_summary(done, total, ok_count, fail_count, eta_text, unavailable_count)
 
     def ui_add_log(row: int, state_left: str, state_right: str, message: str, tag: str):
         if hasattr(app, "add_live_log"):
@@ -7337,7 +7359,9 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
             options.add_argument("--disable-extensions")
             options.add_argument("--disable-background-networking")
             options.add_argument("--disable-sync")
-            options.add_argument("--disable-features=TranslateUI")
+            options.add_argument(CHROME_DISABLE_FEATURES_ARG)
+            for no_throttle_arg in CHROME_NO_THROTTLE_ARGS:
+                options.add_argument(no_throttle_arg)
             options.add_argument("--disable-blink-features=AutomationControlled")
             options.add_argument("--enable-webgl")
             options.add_argument("--use-gl=swiftshader")
@@ -7509,6 +7533,8 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                 "--disable-background-networking",
                                 "--disable-sync",
                                 "--disable-gpu",
+                                *CHROME_NO_THROTTLE_ARGS,
+                                CHROME_DISABLE_FEATURES_ARG,
                             ]
                             subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                             time.sleep(2)
@@ -7974,6 +8000,10 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
         success_count = 0
         fail_count = 0
         unavailable_count = 0
+        # ETA inputs: already-filled rows skipped (not real work, must not count as
+        # speed) and rows left undone because their block stopped early.
+        eta_extra = {"skipped": 0, "abandoned": 0}
+        eta_samples: collections.deque = collections.deque(maxlen=80)
         ui_call(ui_update_summary, 0, target_total, 0, 0, "---", 0)
 
         counter_lock = threading.Lock()
@@ -8018,12 +8048,24 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                 raise last_err
 
         def _calc_eta(done_count: int) -> str:
-            elapsed = max(0.0, time.time() - run_started_at)
-            if done_count > 0 and done_count < target_total:
-                avg = elapsed / done_count
-                remain = int(avg * (target_total - done_count))
-                return format_eta_text(remain)
-            return "---"
+            """
+            Rows left / recent speed. Called under counter_lock.
+            Skipped (already filled) rows are not speed; rows of a block that stopped
+            early are not left to do. Speed uses the last ~80 finished rows, so it follows
+            the number of blocks still running.
+            """
+            real_done = done_count - eta_extra["skipped"]
+            remaining = target_total - done_count - eta_extra["abandoned"]
+            now_t = time.monotonic()
+            if not eta_samples or eta_samples[-1][1] != real_done:
+                eta_samples.append((now_t, real_done))
+            if remaining <= 0 or len(eta_samples) < 3:
+                return "---"
+            t0, d0 = eta_samples[0]
+            span = now_t - t0
+            if real_done <= d0 or span < 15:
+                return "---"
+            return format_eta_text(int(remaining / ((real_done - d0) / span)))
 
         def _start_row(block_name: str, row: int, url: str):
             nonlocal started_count
@@ -8335,6 +8377,7 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                     tracked_error_rows.discard(row)
                     tracked_error_details.pop(row, None)
             with counter_lock:
+                eta_extra["skipped"] += len(rows)
                 started_count += len(rows)
                 processed_count += len(rows)
                 success_count += len(rows)
@@ -8639,6 +8682,8 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                 f"{log_block_name}: Bỏ qua vì dòng đã có đủ output (Drive/Caption/Screenshot)",
                                 "start",
                             )
+                            with counter_lock:
+                                eta_extra["skipped"] += 1
                             _finish_row_ok(log_block_name, row, url, eta_text)
                             continue
 
@@ -9374,6 +9419,10 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                             write_log(
                                 f"[WARN] {log_block_name}: stopped after {unavailable_streak} consecutive unavailable rows"
                             )
+                            with counter_lock:
+                                eta_extra["abandoned"] += sum(
+                                    1 for i_left in pending_indexes if _block_row_eligible(block, i_left)
+                                )
                             break
                     except Exception as e:
                         unavailable_streak = 0
@@ -9466,6 +9515,22 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                             wait_until = time.monotonic() + TIMEOUT_RETRY_EXTRA_WAIT_SEC
                             while time.monotonic() < wait_until and getattr(app, "is_running", True):
                                 time.sleep(0.5)
+                            if "receiving message from renderer" in err_low and worker_driver:
+                                # The tab itself is frozen: retrying in it fails again.
+                                # Open a fresh tab for the retry and drop the frozen one.
+                                try:
+                                    hung_handle = worker_driver.current_window_handle
+                                    worker_driver.switch_to.new_window("tab")
+                                    fresh_handle = worker_driver.current_window_handle
+                                    try:
+                                        worker_driver.switch_to.window(hung_handle)
+                                        worker_driver.close()
+                                    except Exception:
+                                        pass
+                                    worker_driver.switch_to.window(fresh_handle)
+                                    write_log(f"[INFO] Row {row}: opened a fresh tab after renderer timeout")
+                                except Exception as tab_exc:
+                                    write_log(f"[WARN] Row {row}: could not open a fresh tab: {tab_exc}")
                             pending_indexes.insert(0, idx)
                             continue
                         clean_err = format_user_friendly_error(e)
@@ -9513,6 +9578,10 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                     "fail",
                                 )
                                 write_log(f"[WARN] {log_block_name}: stopped after {fb_login_wall_streak} consecutive FB login walls")
+                                with counter_lock:
+                                    eta_extra["abandoned"] += sum(
+                                        1 for i_left in pending_indexes if _block_row_eligible(block, i_left)
+                                    )
                                 break
             finally:
                 # Let the queued cell colouring finish before the block ends.
@@ -9810,6 +9879,8 @@ def _launch_chrome_for_login_impl(browser_port: int = 9223, profile_path: str | 
                 f"--user-data-dir={profile}",
                 "--new-window",
                 "--window-size=1200,900",
+                *CHROME_NO_THROTTLE_ARGS,
+                CHROME_DISABLE_FEATURES_ARG,
                 "about:blank",
             ]
             if sys.platform == "darwin":
@@ -9987,7 +10058,8 @@ exit 1
                         try:
                             fallback_cmd = (
                                 f'start "" "{chrome_path}" --remote-debugging-port={browser_port} '
-                                f'--remote-debugging-address=127.0.0.1 --user-data-dir="{profile}" --new-window about:blank'
+                                f'--remote-debugging-address=127.0.0.1 --user-data-dir="{profile}" '
+                                f'{" ".join(CHROME_NO_THROTTLE_ARGS)} {CHROME_DISABLE_FEATURES_ARG} --new-window about:blank'
                             )
                             subprocess.Popen(["cmd", "/c", fallback_cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                         except Exception:
@@ -10015,6 +10087,8 @@ exit 1
             "--no-default-browser-check",
             "--disable-background-networking",
             "--disable-sync",
+            *CHROME_NO_THROTTLE_ARGS,
+            CHROME_DISABLE_FEATURES_ARG,
             "about:blank",
         ]
 
@@ -10033,7 +10107,8 @@ exit 1
         if os.name == "nt":
             fallback_cmd = (
                 f'start "" chrome --remote-debugging-port={browser_port} '
-                f'--user-data-dir="{profile}" --new-window about:blank'
+                f'--user-data-dir="{profile}" {" ".join(CHROME_NO_THROTTLE_ARGS)} '
+                f'{CHROME_DISABLE_FEATURES_ARG} --new-window about:blank'
             )
             subprocess.Popen(["cmd", "/c", fallback_cmd], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             for _ in range(8):

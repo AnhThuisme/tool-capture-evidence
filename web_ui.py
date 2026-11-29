@@ -11,6 +11,7 @@ import smtplib
 import ssl
 import subprocess
 import tempfile
+import collections
 import threading
 import time
 import traceback
@@ -232,14 +233,64 @@ class WebAppAdapter:
         fail_count: int,
         eta_text: str = "---",
         unavailable_count: int = 0,
+        skipped: int = 0,
+        abandoned: int = 0,
     ):
-        self._job_store["summary"] = {
-            "done": int(done),
-            "total": int(total),
-            "success": int(ok_count),
-            "failed": int(fail_count),
-            "unavailable": int(unavailable_count),
-            "eta": str(eta_text or "---"),
+        """
+        Several blocks (one adapter each) share one job. Each block reports its own
+        counts; the job summary is the SUM of all blocks (before, the last block to
+        report overwrote it, so Done/Total/ETA jumped between blocks).
+        ETA = rows still to do / recent speed of the whole job, where already-filled
+        rows that were skipped do not count as speed.
+        """
+        store = self._job_store
+        progress = store.get("_progress")
+        if not isinstance(progress, dict):
+            progress = {"lock": threading.Lock(), "blocks": {}, "samples": collections.deque(maxlen=80)}
+            store["_progress"] = progress
+        with progress["lock"]:
+            progress["blocks"][id(self)] = {
+                "done": int(done),
+                "total": int(total),
+                "success": int(ok_count),
+                "failed": int(fail_count),
+                "unavailable": int(unavailable_count),
+                "skipped": int(skipped or 0),
+                "abandoned": int(abandoned or 0),
+            }
+            blocks = list(progress["blocks"].values())
+            agg = {k: sum(b[k] for b in blocks) for k in ("done", "total", "success", "failed", "unavailable", "skipped", "abandoned")}
+
+            # Blocks still waiting in the queue have not counted their rows yet:
+            # estimate them from the average of the blocks that already started.
+            expected_blocks = int(store.get("_expected_blocks") or 0)
+            unstarted = max(0, expected_blocks - len(blocks))
+            est_unstarted_rows = 0
+            if unstarted and blocks:
+                est_unstarted_rows = int(round(agg["total"] / len(blocks) * unstarted))
+
+            now = time.monotonic()
+            real_done = agg["done"] - agg["skipped"]
+            samples = progress["samples"]
+            if not samples or samples[-1][1] != real_done:
+                samples.append((now, real_done))
+            remaining = agg["total"] - agg["done"] - agg["abandoned"] + est_unstarted_rows
+            eta_out = "---"
+            if remaining > 0 and len(samples) >= 3:
+                t0, d0 = samples[0]
+                span = now - t0
+                if real_done > d0 and span >= 15:
+                    rate = (real_done - d0) / span
+                    eta_out = evidence.format_eta_text(int(remaining / rate))
+                    if est_unstarted_rows:
+                        eta_out = f"~{eta_out}"
+        store["summary"] = {
+            "done": agg["done"],
+            "total": agg["total"],
+            "success": agg["success"],
+            "failed": agg["failed"],
+            "unavailable": agg["unavailable"],
+            "eta": eta_out,
         }
         self._persist()
 
@@ -3090,6 +3141,9 @@ def _run_job(job_id: str):
         app_adapter.attach_only_existing_browser = False
         job["status"] = "running"
         job["started_at"] = _utc_now_iso()
+        # Fresh progress/ETA state for this run (see WebAppAdapter.update_progress_summary).
+        job.pop("_progress", None)
+        job["_expected_blocks"] = 0
     _persist_jobs(force=True)
 
     previous_runtime = _capture_runtime_settings()
@@ -3147,6 +3201,8 @@ def _run_job(job_id: str):
                     live_job = JOBS.get(job_id)
                     if live_job:
                         live_job["detail"] = f"Song song {total_multi} block nhiều sheet"
+                        # Lets the ETA count blocks still waiting in the queue.
+                        live_job["_expected_blocks"] = total_multi
                 _persist_jobs(force=False)
                 evidence.write_log(f"[DEBUG] Multi-sheet parallel dispatch: {total_multi} block(s)")
 
