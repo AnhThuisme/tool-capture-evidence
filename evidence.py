@@ -80,6 +80,10 @@ UNAVAILABLE_STOP_BLOCK_AFTER = 3
 # Roughly 8 per Facebook account is safe; more on one account gets the session
 # logged out by Facebook. Change this single number to tune.
 MAX_PARALLEL_BLOCKS = 3
+# Wait settings follow the block count:
+# - 3 blocks or fewer: careful (slower) waits, as in version 53a3bd4.
+# - 4 blocks or more: the short waits used when running 5 blocks.
+SLOW_WAIT_PROFILE = MAX_PARALLEL_BLOCKS <= 3
 # Do NOT push Facebook cookies (from Settings or from another block) into the
 # block Chromes: each block uses the login saved in its own Chrome profile.
 # Injecting one session into many Chromes at once made FB log that session out
@@ -145,8 +149,8 @@ FB_MAX_LINKS_PER_MINUTE = 30
 # so the rhythm is not machine-regular; the average stays at the cap.
 FB_GLOBAL_GAP_JITTER = 0.2
 # Per-worker random pause before each FB link.
-FB_LINK_JITTER_MIN_SEC = 0.2
-FB_LINK_JITTER_MAX_SEC = 0.6
+FB_LINK_JITTER_MIN_SEC = 0.5 if SLOW_WAIT_PROFILE else 0.2
+FB_LINK_JITTER_MAX_SEC = 1.5 if SLOW_WAIT_PROFILE else 0.6
 # How long a worker waits for its Chrome debug port (opened by auto-launch)
 # before starting its own Chrome.
 WORKER_ATTACH_WAIT_SEC = 12.0
@@ -285,11 +289,13 @@ PLEASE_WAIT_MAX_WAIT_SEC = 8.0
 PLEASE_WAIT_POLL_SEC = 0.5
 BLANK_SCREEN_RETRY_DELAY_SEC = 4.0
 BLANK_SCREEN_MAX_RETRIES = 1
-MULTI_CAPTURE_INTERVAL_SEC = 1.5
+MULTI_CAPTURE_INTERVAL_SEC = 2.5 if SLOW_WAIT_PROFILE else 1.5
+# Pause after first scrolling a comment into view, before waiting for the page to be ready.
+FB_COMMENT_SETTLE_BEFORE_READY_SEC = 1.0 if SLOW_WAIT_PROFILE else 0.0
 # Pause after scrolling a comment into the middle of the screen, before the shot.
-FB_COMMENT_SETTLE_BEFORE_SHOT_SEC = 0.5
-# Pause after closing Facebook's "log in / see more" popup (was 1.2s).
-FB_POPUP_CLOSE_SETTLE_SEC = 0.5
+FB_COMMENT_SETTLE_BEFORE_SHOT_SEC = 2.0 if SLOW_WAIT_PROFILE else 0.5
+# Pause after closing Facebook's "log in / see more" popup.
+FB_POPUP_CLOSE_SETTLE_SEC = 1.2 if SLOW_WAIT_PROFILE else 0.5
 # Keep every block's Chrome drawing even when its window is behind other windows.
 # Without these, Windows reports a covered window as hidden, Chrome stops painting
 # it and the screenshot hangs: "Timed out receiving message from renderer".
@@ -300,8 +306,8 @@ CHROME_NO_THROTTLE_ARGS = [
 ]
 # Chrome reads only the LAST --disable-features flag, so all features go in one.
 CHROME_DISABLE_FEATURES_ARG = "--disable-features=TranslateUI,CalculateNativeWinOcclusion"
-# Extra pause after a TikTok page looks ready, so the video frame is drawn (was 2.0).
-TIKTOK_SETTLE_AFTER_READY_SEC = 1.2
+# Extra pause after a TikTok page looks ready, so the video frame is drawn.
+TIKTOK_SETTLE_AFTER_READY_SEC = 2.0 if SLOW_WAIT_PROFILE else 1.2
 FB_COMMENT_READY_WAIT = 2.5
 UI_CLICK_SETTLE_SLEEP = 0.2
 UI_SCROLL_SETTLE_SLEEP = 0.15
@@ -9115,8 +9121,9 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                             break
                                     reset_capture_scroll_to_top(worker_driver, url)
                                     if is_facebook_comment_url(url):
-                                        # No pause here: wait_for_capture_surface_ready() just below waits.
-                                        ensure_facebook_comment_in_view(worker_driver, url, settle_sec=0.0)
+                                        ensure_facebook_comment_in_view(
+                                            worker_driver, url, settle_sec=FB_COMMENT_SETTLE_BEFORE_READY_SEC
+                                        )
                                     first_capture_delay = SCREENSHOT_CAPTURE_DELAY + (
                                         TIKTOK_FIRST_CAPTURE_EXTRA_SEC if is_tiktok else 0.0
                                     )
@@ -9129,8 +9136,8 @@ def main_logic(app: ProgressApp, drive_id: str, sheet_url: str, sheet_name: str,
                                     time.sleep(MULTI_CAPTURE_INTERVAL_SEC)
                                 if not png_bytes:
                                     if is_facebook_comment_url(url):
-                                        # Re-centre (the page may have shifted while loading), then a
-                                        # short pause before the shot (was 1s + 0.5s here, plus 1s above).
+                                        # Re-centre (the page may have shifted while loading), then pause
+                                        # before the shot.
                                         ensure_facebook_comment_in_view(
                                             worker_driver, url, settle_sec=FB_COMMENT_SETTLE_BEFORE_SHOT_SEC
                                         )
