@@ -479,6 +479,8 @@ class QuickScanColumnsRequest(BaseModel):
     sheet_name: str
     mode: str = "seeding"
     columns: list[str] = Field(default_factory=list)
+    # Seeding/Booking: 2 = add Drive URL + Screenshot columns, 1 = add only Drive URL.
+    cell_count: int = 2
 
 
 class AccessPolicyUpdateRequest(BaseModel):
@@ -3695,6 +3697,11 @@ body{margin:0;min-height:100vh;background:linear-gradient(180deg,var(--bg-grad-1
 .sheet-link-suggest-action-group{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .sheet-link-suggest-action-group.buttons{justify-content:flex-end}
 .sheet-link-suggest-action-btn{min-height:30px;padding:0 12px;border-radius:999px}
+.sheet-link-cell-toggle{position:relative;display:inline-grid;grid-template-columns:1fr 1fr;align-items:center;height:34px;padding:3px;border-radius:999px;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.04)}
+.sheet-link-cell-toggle button{position:relative;z-index:1;min-width:44px;height:100%;padding:0 10px;border:0;background:transparent;color:inherit;opacity:.6;font:inherit;font-size:13px;font-weight:600;cursor:pointer;border-radius:999px;transition:opacity .15s}
+.sheet-link-cell-toggle button.on{opacity:1}
+.sheet-link-cell-thumb{position:absolute;top:3px;bottom:3px;left:3px;width:calc(50% - 3px);border-radius:999px;background:rgba(90,150,230,.35);border:1px solid rgba(90,150,230,.6);transition:transform .2s ease}
+.sheet-link-cell-thumb.right{transform:translateX(100%)}
 .sheet-link-suggest-action-btn.icon-only{min-width:34px;width:34px;height:34px;padding:0;display:inline-flex;align-items:center;justify-content:center}
 .sheet-link-suggest-action-btn.icon-only svg{width:15px;height:15px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
 .sheet-link-suggest-action-btn.active{border-color:rgba(52,195,143,.32);background:rgba(52,195,143,.14);color:var(--green)}
@@ -4722,6 +4729,15 @@ let sheetLinkSuggestPayloadByMode = {
 };
 let sheetLinkSuggestSourceKeyByMode = { seeding: '', booking: '', scan: '' };
 let activeSheetColumnTarget = null;
+// "1 ô" = add only a Drive URL column right of the link; "2 ô" = Drive URL + Screenshot.
+let sheetLinkCellCount = (() => {
+  try { return localStorage.getItem('sheet_link_cell_count') === '1' ? 1 : 2; } catch (e) { return 2; }
+})();
+function setSheetLinkCellCount(value) {
+  sheetLinkCellCount = Number(value) === 1 ? 1 : 2;
+  try { localStorage.setItem('sheet_link_cell_count', String(sheetLinkCellCount)); } catch (e) {}
+  renderSheetLinkSuggestions();
+}
 let bulkSheetLinkSelectionMode = false;
 let bulkSheetLinkSelectionsByMode = { seeding: [], booking: [], scan: [] };
 let sheetLinkSuggestLoadedByMode = { seeding: false, booking: false, scan: false };
@@ -5017,7 +5033,9 @@ const I18N = {
     sheetLinkSuggestSheetFmt: sheet => `Sheet: ${sheet}`,
     sheetLinkSuggestFind: 'Tìm cột',
     sheetLinkSuggestLoading: 'Đang quét cột có link...',
-    sheetLinkSuggestHelp: 'Chọn cột chứa Link URL rồi bấm Tạo block, hệ thống sẽ thêm Drive URL ở cột bên phải (1 ô) và Screenshot ở cột bên phải tiếp theo (2 ô).',
+    sheetLinkSuggestHelp: 'Chọn cột chứa Link URL rồi bấm Tạo block, hệ thống sẽ thêm 2 ô bên phải: Drive URL và Screenshot.',
+    sheetLinkSuggestHelpOne: 'Chọn cột chứa Link URL rồi bấm Tạo block, hệ thống sẽ thêm 1 ô bên phải để điền Drive URL.',
+    sheetLinkCellCountTitle: 'Số ô thêm bên phải cột link',
     sheetLinkSuggestScanHelp: 'Chọn cột chứa Link hình ảnh rồi chọn Tạo block, hệ thống sẽ tự nhận Text Column là ô bên trái và Result Column là thêm 1 ô mới bên phải.',
     sheetLinkSuggestReady: 'Bấm Quét nhanh để quét các cột đang chứa link trong sheet này.',
     sheetLinkSuggestNeedSheet: 'Chọn đúng Sheet Name để hệ thống có thể quét cột link.',
@@ -5395,6 +5413,8 @@ const I18N = {
     sheetLinkSuggestFind: 'Find columns',
     sheetLinkSuggestLoading: 'Scanning link columns...',
     sheetLinkSuggestHelp: 'Choose the Link URL column, then click Create blocks. The app auto-adds Drive URL on the right and Screenshot next to Drive URL.',
+    sheetLinkSuggestHelpOne: 'Choose the Link URL column, then click Create blocks. The app auto-adds one Drive URL column on the right.',
+    sheetLinkCellCountTitle: 'Columns added to the right of the link column',
     sheetLinkSuggestScanHelp: 'Image link: pick a link column and click Create blocks. The app will set Text Column to the left cell and Result Column to a new cell on the right.',
     sheetLinkSuggestReady: 'Click Quick scan to detect link-bearing columns in this sheet.',
     sheetLinkSuggestNeedSheet: 'Choose a valid sheet name so the app can scan link columns.',
@@ -6125,6 +6145,7 @@ async function addBlocksFromSelectedLinkColumns() {
         sheet_name: rawName,
         mode: currentRunMode,
         columns: selected,
+        cell_count: sheetLinkCellCount,
       }),
     });
     const items = Array.isArray(out?.items) ? out.items : [];
@@ -6146,6 +6167,9 @@ async function addBlocksFromSelectedLinkColumns() {
           template,
         )
       );
+      if (currentRunMode !== 'scan' && sheetLinkCellCount === 1) {
+        blocks[blocks.length - 1].col_screenshot = '';
+      }
     });
     pendingMappingScrollMode = currentRunMode;
     pendingMappingHighlightIndex = Math.max(0, blocks.length - items.length);
@@ -6319,7 +6343,11 @@ function renderSheetLinkSuggestions(payload = null) {
     const block = ensureMappingBlocks(active.mode)[active.index] || {};
     helperText = t('sheetLinkSuggestActiveFmt')(field?.label || active.key, String(block?.name || '').trim());
   } else if (loaded) {
-    helperText = columns.length ? (modeKey === 'scan' ? t('sheetLinkSuggestScanHelp') : t('sheetLinkSuggestHelp')) : '';
+    helperText = columns.length
+      ? (modeKey === 'scan'
+        ? t('sheetLinkSuggestScanHelp')
+        : t(sheetLinkCellCount === 1 ? 'sheetLinkSuggestHelpOne' : 'sheetLinkSuggestHelp'))
+      : '';
   }
   const sheetLabel = loaded && rawSheetName ? t('sheetLinkSuggestSheetFmt')(rawSheetName) : '';
   const metaText = [sheetLabel, helperText].filter(Boolean).join(' · ');
@@ -6335,8 +6363,14 @@ function renderSheetLinkSuggestions(payload = null) {
   const quickScanDisabled = loading;
   if (bulkSupported) {
     const bulkAddLabel = modeKey === 'seeding' ? t('sheetLinkFillBlocks') : t('sheetLinkBulkAdd');
+    const cellToggle = modeKey === 'scan' ? '' : `
+        <div class="sheet-link-cell-toggle" role="radiogroup" title="${esc(t('sheetLinkCellCountTitle'))}" aria-label="${esc(t('sheetLinkCellCountTitle'))}">
+          <span class="sheet-link-cell-thumb${sheetLinkCellCount === 2 ? ' right' : ''}" aria-hidden="true"></span>
+          <button type="button" role="radio" aria-checked="${sheetLinkCellCount === 1}" class="${sheetLinkCellCount === 1 ? 'on' : ''}" onclick="setSheetLinkCellCount(1)">1 ô</button>
+          <button type="button" role="radio" aria-checked="${sheetLinkCellCount === 2}" class="${sheetLinkCellCount === 2 ? 'on' : ''}" onclick="setSheetLinkCellCount(2)">2 ô</button>
+        </div>`;
     actionsNode.innerHTML = loaded ? `
-      <div class="sheet-link-suggest-action-group buttons">
+      <div class="sheet-link-suggest-action-group buttons">${cellToggle}
         <button class="btn sheet-link-suggest-action-btn icon-only" type="button" title="${esc(t('sheetLinkReload'))}" aria-label="${esc(t('sheetLinkReload'))}" onclick="reloadSheetLinkSuggestions()" ${quickScanDisabled ? 'disabled' : ''}>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"></path><path d="M21 3v6h-6"></path></svg>
         </button>
@@ -6659,6 +6693,7 @@ async function applySuggestedSheetColumn(column) {
             sheet_name: blockSheetName,
             mode: 'seeding',
             columns: [normalizedColumn],
+            cell_count: sheetLinkCellCount,
           }),
         });
         const first = Array.isArray(out?.items) ? out.items[0] : null;
@@ -6678,7 +6713,8 @@ async function applySuggestedSheetColumn(column) {
     const next1 = shiftSheetColumn(resolvedColumn, 1);
     const next2 = shiftSheetColumn(resolvedColumn, 2);
     if (next1) blocks[target.index].col_drive = next1;
-    if (next2) blocks[target.index].col_screenshot = next2;
+    if (sheetLinkCellCount === 1) blocks[target.index].col_screenshot = '';
+    else if (next2) blocks[target.index].col_screenshot = next2;
   }
   if (modeKey === 'booking' && keyKey === 'col_url') {
     const next1 = shiftSheetColumn(resolvedColumn, 1);
@@ -10572,9 +10608,10 @@ def create_quick_block_columns(request: Request, payload: QuickScanColumnsReques
         raise HTTPException(status_code=400, detail="Không lấy được sheet id để tạo cột nhanh")
 
     selected_indexes = [evidence.col_letter_to_index(column) or 0 for column in normalized_columns]
+    drive_only = mode != "scan" and int(payload.cell_count or 2) == 1
+    width = 1 if (mode == "scan" or drive_only) else 2
     requests: list[dict[str, Any]] = []
     for column_index in sorted(selected_indexes, reverse=True):
-        width = 1 if mode == "scan" else 2
         requests.append(
             {
                 "insertDimension": {
@@ -10610,7 +10647,7 @@ def create_quick_block_columns(request: Request, payload: QuickScanColumnsReques
             )
             left_insertions += 1
         else:
-            final_link_index = source_index + (left_insertions * 2)
+            final_link_index = source_index + (left_insertions * width)
             drive_index = final_link_index + 1
             screenshot_index = final_link_index + 2
             items.append(
@@ -10618,7 +10655,7 @@ def create_quick_block_columns(request: Request, payload: QuickScanColumnsReques
                     "source_column": source_column,
                     "link_column": evidence.col_index_to_letter(final_link_index),
                     "drive_column": evidence.col_index_to_letter(drive_index),
-                    "screenshot_column": evidence.col_index_to_letter(screenshot_index),
+                    "screenshot_column": "" if drive_only else evidence.col_index_to_letter(screenshot_index),
                 }
             )
             left_insertions += 1
