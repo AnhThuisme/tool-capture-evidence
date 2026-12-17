@@ -143,8 +143,9 @@ def is_facebook_reel_url(url: str) -> bool:
 # Facebook pacing: cap how many FB links the WHOLE tool opens per minute (all
 # blocks combined). Facebook logs the account out after too many page views in a
 # short time (seen at ~20 links/min for ~45 min). Lower = slower but safer.
-# Change this single number to tune.
-FB_MAX_LINKS_PER_MINUTE = 30
+# 3 blocks take ~17s per link (~11 links/min), so the cap only slows them when it is
+# below that: 8/min. The 5-block profile keeps 30.
+FB_MAX_LINKS_PER_MINUTE = 8 if SLOW_WAIT_PROFILE else 30
 # Each gap between two FB loads is randomized +/-20% around 60/FB_MAX_LINKS_PER_MINUTE
 # so the rhythm is not machine-regular; the average stays at the cap.
 FB_GLOBAL_GAP_JITTER = 0.2
